@@ -167,7 +167,7 @@ func main() {
 
 | 角色 | 技术上是什么 | 跑在哪 | 职责边界 |
 |---|---|---|---|
-| **Temporal Server** | 一套集群服务 + 外接数据库 | 平台层（你自己集群里的有状态服务） | **只记账和调度**：写 Event History、决定何时派哪个 task、按策略重试、提供查询入口；**从不执行你的函数** |
+| **Temporal Server** | 一套集群服务 + 外接数据库（内部四个服务，拆解见 3.4） | 平台层（你自己集群里的有状态服务） | **只记账和调度**：写 Event History、决定何时派哪个 task、按策略重试、提供查询入口；**从不执行你的函数** |
 | **Worker 进程** | 你写的普通 Go 进程，`w.Run()` 后常驻 | 业务侧，K8s 里就是个多副本 Deployment | 唯一执行代码的地方：持一张注册表（N 个 Workflow 类型 + M 个 Activity 类型），主动 poll 队列领 task |
 | **Workflow 函数** | 一个特殊签名的 Go 函数（收 `workflow.Context`） | Worker 进程内，Workflow 那条回路（见 3.2） | **只决定下一步做什么**：算分支、请求调 Activity、设 Timer；不许碰网络 / DB / 文件 |
 | **Activity 函数** | 一个普通 Go 函数（收 `context.Context`） | Worker 进程内，Activity 那条回路（见 3.2） | **真的动手**：HTTP、DB、MQ 全在这里；失败由 Server 按 `RetryPolicy` 重派 |
@@ -240,7 +240,55 @@ Workflow 回路"必须快"是有硬指标的：**WorkflowTask 默认超时 10 �
 
 ### 3.4 部署视角：这些角色怎么接力
 
-上线阶段你只做两件事：部署好 Server，再把上面那些函数打成一个常驻进程、多副本部署。之后每个业务动作都只是客户端点火——整条接力画成时序图（注意所有"派活"箭头的发起方都是 Worker，long poll 领活，Server 从不外推）：
+先把前面那些角色摊成一张静态拓扑图——第三章讲的是"谁负责什么"，这张图讲"谁跑在哪、谁连谁"（Server 只画到"入口 + 后端 + 数据库"三层，内部四个服务的分工见下表）：
+
+```mermaid
+flowchart TB
+    subgraph CLIENT["使用方（都是客户端）"]
+        direction LR
+        CL["业务代码里的 SDK Client<br/>Start / Signal / Query"]
+        OPS["CLI / Web UI<br/>排错、看 History、手工完结"]
+    end
+    subgraph SVC["Temporal Service（平台层，你运维）"]
+        direction TB
+        FE["Frontend Service<br/>唯一入口 7233"]
+        BK["History / Matching / Worker<br/>记账、匹配 task、内部杂活"]
+        DB[("数据库<br/>存 Event History，事实源")]
+    end
+    subgraph WK["Worker 进程（业务侧，多副本 Deployment）"]
+        direction TB
+        WFW["Workflow 回路"]
+        WAC["Activity 回路"]
+    end
+    DS["下游服务<br/>支付 / 库存 / 物流"]
+
+    CL -->|"gRPC 7233"| FE
+    OPS --> FE
+    WFW -->|"long poll 领 WorkflowTask"| FE
+    WAC -->|"long poll 领 ActivityTask"| FE
+    FE --> BK
+    BK --> DB
+    WAC -->|"真正的业务调用"| DS
+```
+
+Server 那格展开的四个服务，各有独立的扩容曲线：
+
+| 组件 | 干什么 | 默认端口（可配） |
+|---|---|---|
+| **Frontend Service** | 无状态网关，所有进出的唯一入口：鉴权、限流、校验，再按 Workflow ID 哈希路由到后端 | gRPC 7233（客户端和 Worker 都连这一个）· 成员发现 6933 |
+| **History Service** | 真正记账的：每条执行归属一个 History Shard，写 Event History、维护可变状态与内部队列（transfer / timer / visibility） | 7234 · 6934 |
+| **Matching Service** | 托管你看到的 Task Queue，负责把 task 和正在 poll 的 Worker 配对 | 7235 · 6935 |
+| **Worker Service** | 跑 **Temporal 自己的**系统流程：历史归档、过期清理、跨集群复制 | 6939（成员发现）；它发起的内部流程同样走 Frontend 入口 |
+
+图里省掉的一块：Elasticsearch（或 SQL 高级可见性）只服务 `List` 类查询，是可选件，不参与执行链路。
+
+三个容易踩的点：
+
+- **Worker Service ≠ 你的 Worker**，只是撞名：前者是平台自己的后台杂役（归档、清理、复制），跑在 Server 侧；后者是你写的业务进程——整张图里只有 Worker 进程那一格跑的是你的代码。
+- **入口只有 Frontend**：SDK Client、CLI、Web UI、Worker 的 long poll，四条线全打到 7233，没有任何一方直连 History / Matching。
+- **`temporal server start-dev` 是这一整坨的懒人包**：四个服务 + Web UI 塞进一个进程、后端挂 SQLite——第一章那条命令起的"一个二进制"就是上面这张图。生产环境按 Helm chart 拆成四个 Deployment 各横向扩，数据库换成独立部署的 MySQL / PostgreSQL / Cassandra，Event History 全在数据库里，Server 进程本身可随便重启。
+
+拓扑之外，上线阶段你只做两件事：部署好 Server，再把上面那些函数打成一个常驻进程、多副本部署。之后每个业务动作都只是客户端点火——整条接力画成时序图（注意所有"派活"箭头的发起方都是 Worker，long poll 领活，Server 从不外推）：
 
 ```mermaid
 sequenceDiagram
@@ -342,7 +390,7 @@ sequenceDiagram
 | Activity 函数 | 执行：真调外部 | 按 ActivityTask 生命周期，at-least-once | ✅ | 换副本重做，接口必须幂等 |
 | Task Queue | 逻辑队列名 | 只是个名字，无需创建 | ❌ | 不是独立服务、无需运维；积压的 task 同样持久化在数据库里，Worker 全挂了活也不丢 |
 
-**Temporal 完整工作流程**——从上线到跑完一条流程，八个动作（箭头方向都以 Worker 主动领活为前提，图见 3.4）：
+**Temporal 完整工作流程**——从上线到跑完一条流程，八个动作（箭头方向都以 Worker 主动领活为前提，拓扑见 3.4 架构图、接力见 3.4 时序图）：
 
 1. **部署 Temporal Server**：现成的集群服务，不用自己写；后端接一个数据库，用来存 Event History；
 2. **写 Workflow + Activity 代码**：都是普通 Go 函数，一个只决定下一步，一个真去调外部；
