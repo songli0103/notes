@@ -10,7 +10,7 @@ created: 2026-11-30
 
 # 📨 Kafka
 
-> 故事线：异步化解耦的五种通用病 → Kafka 的解（一份追加日志：写一次、各消费组自持位点）→ 按生产形态起 3 broker 集群、建三个 topic、跑通多个消费组 → 回头把八个名词钉在哪一层、分区日志怎么存怎么复制、整条链路怎么接力 → 半夜一台 broker 挂了、消费者又开始 rebalance，消息到底是丢还是重 → 命令速查与新手报错 → 总结与选型边界。客户端示例统一用 **franz-go**（`twmb/franz-go`），broker 按 **KRaft 模式（3.5+ / 4.x，无 ZooKeeper）** 讲；不涉及具体项目，项目用法见 [[Kafka项目实战]]。
+> 故事线：异步化解耦的五种通用病 → Kafka 的解（一份追加日志：写一次、各消费组自持位点）→ 概念与整体架构（名词 → 架构图 → 分区与消费组的规矩 → 一次投递的接力 → 凭什么扛得住）→ 按生产形态起 3 broker 集群、建三个 topic、跑通多个消费组，把名词全用一遍 → 一句公式、两条路径、角色总表。客户端示例统一用 **franz-go**（`twmb/franz-go`），broker 按 **KRaft 模式** 讲。
 
 ## 一、为什么要引入
 
@@ -28,82 +28,243 @@ created: 2026-11-30
 
 ### 1.2 Kafka 的解：追加日志 + 各自位点，五种病一次治
 
-Kafka 的中间层只有一个物件：**topic——只能追加、不可变、落在 broker 磁盘上按时间过期的分区日志**；生产端往里写，消费组各自记着自己的位点来读。
+Kafka 的中间层只有一个物件：**topic——只能追加、不原地改写、落在 broker 磁盘上按保留策略清理的分区日志**；生产端往里写，消费组各自记着自己的位点来读。
 
 ```mermaid
 flowchart LR
     P["生产者<br/>只 append，拿到 ack 就返回"]
-    P -->|"写入"| L["topic：分区日志<br/>只追加、不可变<br/>offset → 0 1 2 3 4 5 6 7 8 9<br/>按 retention 过期，不因被读而消失"]
+    P -->|"写入"| L["topic：分区日志<br/>只追加、不原地改写<br/>offset → 0 1 2 3 4 5 6 7 8 9<br/>按 retention 清理，不因被读而消失"]
     L -->|"自持位点 = 5"| A["消费组 A"]
     L -->|"自持位点 = 9"| B["消费组 B"]
-    L -.->|"今天新加，生产端零改动"| C["消费组 C"]
+    L -.->|"新加下游"| C["消费组 C<br/>生产端零改动"]
 ```
 
-图里三段各说一件事：
-
-- **左边**：生产者只 append，拿到 ack 就返回，它不认识任何消费者；
-- **中间**：日志只追加、不可变，按 `retention`（默认 7 天）过期，**不因被读而消失**——所以下游算错了能把位点倒回去重跑（**重放**）；
-- **右边**：位点归每个消费组自己，A 读到 5、B 读到 9 互不抢消息；新组 C 只要订阅就能拿到窗口内的全量历史。
-
-落到 1.1 那五种病上：
+落到那五种病上：
 
 | # | Kafka 靠什么治好 |
 |---|---|
 | 1 同步阻塞 | 调用链在 broker 处断开：生产端只 append，下游耗时与它无关 |
 | 2 强耦合 | 双方只认 topic 名；新下游起个新消费组订阅即可，**生产端零改动** |
-| 3 流量洪峰 | 事件先落盘排队，消费端按自身能力匀速拉；顺序写 + 页缓存 + `sendfile` 零拷贝让缓冲容量以 **TB** 计 |
-| 4 分布式事务 | 本地事务 + 发一条事件；`acks` + `min.insync.replicas` 保证送达契约，消费端重试到成功 |
-| 5 独立扩缩容 | 消费并行度 = 分区数：加副本消费者或加分区即可，生产端无感 |
+| 3 流量洪峰 | 事件先落盘排队（顺序写 + 页缓存），队列深度看磁盘容量而不是内存大小，堆得再多也不会把进程撑爆；消费端按自身能力匀速拉 |
+| 4 分布式事务 | 本地事务 + 发一条事件，消费端重试到成功（要严格"要么都成"还得配 outbox 表或 Kafka 事务）；`acks` + `min.insync.replicas` 只管一件事：写进 broker 的事件不丢 |
+| 5 独立扩缩容 | 消费并行度以分区数为上限：实例不够加实例，分区不够加分区，生产端全程无感 |
 
 **一句话**：所有解法都来自同一个动作——把"要通知谁、谁处理到哪了"从调用栈里搬出来，交给一份公共日志记账。
 
-## 二、生产形态的骨架：先跑起来
+## 二、概念与整体架构
 
-骨架就四件事：起集群、建 topic、写生产、起多组消费，再加一步核对、一步演练。全部按生产形态给：多 broker、每分区 3 副本（一个副本占一台 broker，所以副本数不能多于 broker 数）、多 topic 多分区、多消费组。
+### 2.1 先把名词钉住
 
-**① 起集群**——3 节点 KRaft，每台同时承担 broker 与 controller：
+- **Broker** = 一个 Kafka 进程（节点的抽象，K8s 里就是一个 Pod），承载若干分区的副本；"集群"就是若干 broker 的集合。
+- **Topic** = 逻辑分类名，可以跨多个 broker，也可以只在一个 broker 上；它只是分区的命名空间，**本身不参与并行与复制**。
+- **Partition** = topic 的分片，每个分区各存一部分数据；**顺序、并发、复制、迁移全以分区为单位**。
+- **Replica** = partition 的一份拷贝（`--replication-factor` 就是这个数），分两种角色：
+  - **Leader replica** → 处理该分区的一切读写，生产端只往它写；
+  - **Follower replica** → 只从 leader 拉日志追平、不接客户端请求；leader 挂了只有它有资格继任。
+  - **ISR** = 此刻还跟得上 leader 的那批副本（**含 leader 自己**）。判据不是"落后几条"，而是时间：落后超过 `replica.lag.time.max.ms`（默认 30 秒）就被踢出，之后追回来再重新加入。`acks=all` 等的就是这个集合。
+- **Segment** = partition 在磁盘上的落地形式：若干段文件顺序追加，配稀疏索引好按 offset 定位；过期清理整段整段地删，不是逐条抹掉。对外写入永远只追加——`cleanup.policy=compact` 是后台把同 key 的旧记录合并成只留最后一条，于是"一个 topic 当状态表用"才成立（后面的 `user-profile` 就是这么用的）。
 
-```yaml
-# docker-compose.yml
-x-kafka: &base
-  image: bitnami/kafka:3.8
-  restart: unless-stopped
-  environment: &base-env
-    KAFKA_ENABLE_KRAFT: "yes"
-    KAFKA_CFG_PROCESS_ROLES: "broker,controller"
-    KAFKA_CFG_CONTROLLER_QUORUM_VOTERS: "1@kafka-1:9093,2@kafka-2:9093,3@kafka-3:9093"
-    KAFKA_CFG_LISTENERS: "BROKER://:9092,CONTROLLER://:9093"
-    KAFKA_CFG_INTER_BROKER_LISTENER_NAME: "BROKER"
-    KAFKA_CFG_CONTROLLER_LISTENER_NAMES: "CONTROLLER"
-    KAFKA_CFG_LISTENER_SECURITY_PROTOCOL_MAP: "BROKER:PLAINTEXT,CONTROLLER:PLAINTEXT"
-    # ---- 生产基线：不自动建 topic，内部 topic 也要三副本，写不到 2 副本就报错 ----
-    KAFKA_CFG_AUTO_CREATE_TOPICS_ENABLE: "false"
-    KAFKA_CFG_DEFAULT_REPLICATION_FACTOR: "3"
-    KAFKA_CFG_OFFSETS_TOPIC_REPLICATION_FACTOR: "3"
-    KAFKA_CFG_MIN_INSYNC_REPLICAS: "2"
-    KAFKA_CFG_LOG_RETENTION_HOURS: "168"
+几个协作角色：
 
-services:
-  kafka-1:
-    <<: *base
-    environment: {<<: *base-env, KAFKA_CFG_NODE_ID: "1", KAFKA_CFG_ADVERTISED_LISTENERS: "BROKER://kafka-1:9092"}
-    volumes: ["./data/k1:/bitnami/kafka"]
-  kafka-2:
-    <<: *base
-    environment: {<<: *base-env, KAFKA_CFG_NODE_ID: "2", KAFKA_CFG_ADVERTISED_LISTENERS: "BROKER://kafka-2:9092"}
-    volumes: ["./data/k2:/bitnami/kafka"]
-  kafka-3:
-    <<: *base
-    environment: {<<: *base-env, KAFKA_CFG_NODE_ID: "3", KAFKA_CFG_ADVERTISED_LISTENERS: "BROKER://kafka-3:9092"}
-    volumes: ["./data/k3:/bitnami/kafka"]
+| 名词 | 一句话 | 谁持有 |
+|---|---|---|
+| **Offset** | 消息在分区内的单调递增下标，跨分区没有全局意义 | 生产端收到、消费端提交 |
+| **Record Key** | 可选路由键，`hash(key) % 分区数` 决定落哪个分区，从而决定"谁和谁有序"；不带 key 就由客户端自己挑分区，也就谈不上"谁和谁有序" | 生产端 |
+| **Consumer / Consumer Group** | 实例 = 一个消费进程；组 = 一份独立位点，**同组内一个分区同一刻只派给一个成员**，组与组彼此独立 | 消费端进程 + broker 协调 |
+| **Controller** | KRaft quorum 里当选的那台 broker：分区 leader 选举、副本重分配、元数据广播 | 集群（多数存活才可用） |
+| **Group Coordinator** | 负责某个组的再均衡编排与位点提交的那台 broker | 某台 broker 兼任 |
+
+**Controller 与 KRaft**：早期 Kafka 把集群元数据托管给 ZooKeeper，controller 只是 ZK 上的一个临时节点，换人要等 ZK 会话超时。KRaft 把元数据本身做成一份 Raft 复制的日志（`__cluster_metadata`，落在 controller 的 `log.dirs` 里），ZooKeeper 整个删掉（4.0 起已无 ZK 模式）——少养一个系统；切主不再等会话超时，元数据按批增量下发，单集群能管的分区数从 ZK 时代实践里的数万级抬到官方设计目标的百万级。
+
+### 2.2 整体架构
+
+图例：**★ = leader replica，○ = follower replica**。
+
+```mermaid
+flowchart TB
+    P["生产者<br/>produce(topic, key, value)<br/>按 hash(key) 选分区，只连 leader"]
+
+    subgraph CLU["Kafka 集群（KRaft，broker 兼任 controller）"]
+        direction TB
+        T["Topic order = p0 + p1 + p2<br/>3 分区 × 3 副本"]
+        T2["Topic pay = q0 + q1<br/>2 分区 × 2 副本"]
+        B1["Broker 1<br/>order：p0 ★ / p1 ○ / p2 ○<br/>pay：q0 ★（兼任 Group Coordinator）"]
+        B2["Broker 2<br/>order：p1 ★ / p0 ○ / p2 ○<br/>pay：q0 ○ / q1 ★"]
+        B3["Broker 3<br/>order：p2 ★ / p0 ○ / p1 ○<br/>pay：q1 ○"]
+        T -->|"各分区各有 leader"| B1
+        T --> B2
+        T --> B3
+        T2 -->|"只画 leader 落点"| B1
+        T2 --> B2
+    end
+
+    G1["消费组 A：订阅 order<br/>3 个实例，一人一个分区"]
+    G2["消费组 B：订阅 order<br/>1 个实例，包揽三个分区"]
+    G3["消费组 C：订阅 pay<br/>2 个实例，一人一个分区"]
+
+    P -->|"写入"| T
+    B1 -->|"消费端主动拉"| G1
+    B2 --> G1
+    B3 --> G1
+    B2 --> G2
+    B1 --> G3
+    B2 --> G3
+    G1 -->|"提交位点"| B1
+```
+
+真正存数据、被复制、被消费的是 p0/p1/p2 这样的分区，分区数与副本数每个 topic 自己定（order 3×3、pay 2×2），所以同一批 broker 上并排躺着两个 topic 的副本。每台 broker 同时是某些分区的 ★、某些分区的 ○，★ 打散得越均匀负载越平（`kafka-topics.sh --describe` 一眼就能看）；controller 和 Group Coordinator 也一样由 broker 兼任，不额外占机器（`process.roles=broker,controller`），于是一次读写只找分区 leader、一次提交只找本组的 coordinator。消费端一个下游一个组：A、B 都订阅 order，C 只订阅 pay，各组位点互不相干。
+
+### 2.3 分区：顺序与并发的唯一单位
+
+- **有 key**：`partition = hash(key) % 分区数`，同 key 永远同分区 → 分区内按 offset 严格有序；不同 key 之间**不保证顺序**（同分区内跨批次重试也可能乱序，开了生产端幂等才不会）。要全局有序只能 1 个分区，等于放弃并行。
+- **无 key**：客户端自己挑分区（Java 新版按批次粘性，franz-go 偏随机 / 按负载），只求摊匀，吞吐优先。
+- **加分区不是无损扩容**：除数一变，已有 key 就被重新映射，"同一实体落同一分区"从此断档——只有不依赖跨分区顺序（或自己按事件时间归并）的下游才敢加。分区数**只能增不能减**。
+- **分区数是这个 topic 消费并行度的天花板**：想在消费侧提并行度，只能加分区。
+
+### 2.4 消费组：多个实例不等于重复消费
+
+```mermaid
+flowchart LR
+    subgraph TOP["一个 topic 的 3 个分区"]
+        L0["p0"]
+        L1["p1"]
+        L2["p2"]
+    end
+    subgraph G1["消费组 A：3 个实例"]
+        C1["实例 1"]
+        C2["实例 2"]
+        C3["实例 3"]
+    end
+    subgraph G2["消费组 B：1 个实例"]
+        D1["实例 1"]
+    end
+    L0 --> C1
+    L1 --> C2
+    L2 --> C3
+    L0 --> D1
+    L1 --> D1
+    L2 --> D1
+```
+
+同一份日志被两个组各读一遍：A 组三个实例一人一个分区（并行度拉满），B 组一个实例吃下全部分区——同一份数据既能喂数仓又能建索引，谁也不挡谁。
+
+三条铁律：
+
+1. **分区在同组内只属于一个成员（消费者实例）** → 消费并行度 = min(实例数, 分区数)，实例多于分区就有多余的空转；
+2. **不同组各自维护 offset** → 同一份日志可被任意多个下游独立消费、独立回溯；
+3. 组内成员增减 / 订阅变化 / 成员超时都会触发 **rebalance**（把这个组的分区重新分一遍）。切换的瞬间旧成员手上那批可能还没处理完、新成员已按上次提交的位点重拉 → **短暂的重复消费**，所以处理逻辑必须幂等：同一个 offset 来两次也只能生效一次。
+
+另外两点：
+
+- **消费永远是拉**，broker 从不推：下游慢了就少拉，压力不会顶回生产端——"削峰"就是这么来的；代价是实时性受 poll 间隔与长轮询超时限制。
+- **一个实例管多个分区时，分区之间可以并行甚至乱序**，有序性只在分区内成立。要"同一实体按序处理"，得生产端用 key 钉住分区、消费端对该分区串行，两者同时做到。
+
+### 2.5 一次投递怎么接力
+
+全程 17 步：① ② 问路，③ ⑥ 生产端攒批，⑦ ⑩ 写入与副本确认，⑪ ⑫ 入组分配，⑬ ⑰ 拉取、处理、提交位点。⑩ 分成功与超时两条路，超时后的重试是重复消费的来源之一。
+
+```mermaid
+sequenceDiagram
+    participant PR as 生产者进程
+    participant B1 as Broker 1<br/>p0 的 leader，本例兼任 Group Coordinator
+    participant B23 as Broker 2 / Broker 3<br/>p0 的 follower
+    participant CS as 消费组实例
+
+    PR->>B1: ① bootstrap：连任一 broker，发 Metadata 请求
+    B1-->>PR: ② 元数据（order 三个分区各自的 leader 地址）
+    Note over PR: ③ 序列化 key / value<br/>④ 有 key 才 hash(key) % 分区数 定位分区<br/>⑤ 记录写进 RecordAccumulator 缓冲区
+    Note over PR: ⑥ 攒够 batch.size 或等满 linger.ms，Sender 线程取出成批发送
+    PR->>B1: ⑦ ProduceRequest（topic=order，partition=p0，一批记录）
+    B1->>B1: ⑧ 顺序追加 order-0 的 Segment 文件（写页缓存即算落盘）
+    Note over B1: topic 只是分区目录的归组名，落盘、复制、迁移的单位都是分区
+    B23->>B1: ⑨ Fetch 追平日志（掉队超 30 秒就出 ISR）
+    alt ISR 全部追平
+        B1-->>PR: ⑩ ProduceResponse（acks=all 才算成功，带 offset）
+    else 超时仍没等齐
+        B1-->>PR: ⑩ 返回错误，客户端重试（此时可能已写成功，于是出现重复）
+    end
+
+    CS->>B1: ⑪ JoinGroup（组名 + 订阅 order）
+    B1-->>CS: ⑫ SyncGroup 分配方案（实例 1 负责 p0，从已提交位点续读）
+    Note over CS,B1: 该组第一次消费、没有已提交位点时，按 auto.offset.reset 选 earliest 或 latest
+    Note over CS,B1: 入组之后按 heartbeat.interval.ms 持续续约，成员增减或心跳超时就会触发再均衡，⑪ ⑫ 重来
+    CS->>B1: ⑬ FetchRequest（order / p0，offset=42）
+    Note over B1,CS: 长轮询（无新数据就 hold 到 fetch.max.wait.ms 再返回空批次）
+    B1-->>CS: ⑭ 消息批次（按稀疏索引定位段文件，sendfile 零拷贝）
+    Note over CS: ⑮ 反序列化 + 业务处理
+    CS->>B1: ⑯ Commit(offset=87)
+    Note over CS,B1: 提交的键是（组名 + topic + 分区），写进 __consumer_offsets，它也是个 topic
+    CS->>B1: ⑰ 下一轮 poll（回到 ⑬）
+```
+
+三处容易混：
+
+- **② 之后不必每条都问元数据**：路由表缓在客户端，只对 leader 直连写；分区 leader 变了（那台 broker 挂了，或被 controller 换人）才会在下一次请求里报 `NOT_LEADER_FOR_PARTITION`，客户端刷新元数据重来（Java 客户端另有 `metadata.max.age.ms`，默认每 5 分钟兜底刷新一次）。`advertised.listeners` 正是 ② 里返回的地址，配错就连不上；
+- **⑪ ⑫ 的 Coordinator 与 ⑦ ⑬ 的 leader 是两种角色**，只是恰好落在同一台 broker 上：Coordinator 是"这个组对应的那个 `__consumer_offsets` 分区的 leader 所在 broker"（`__consumer_offsets` 默认 50 个分区，按组名散到其中一个），管再均衡和收位点；分区 leader 管业务日志的读写。换个组名，Coordinator 很可能就是另一台机器；
+- **⑯ 的位点只说明"读到哪"，不说明"处理成功没"**：像图上先处理再提交，崩在中间就会重读一遍；反过来先提交再处理，崩了就永久跳过一批。自动提交把这条线交给定时任务，位置更不由你控制。
+
+"没等齐"分两种，后果完全不同：
+
+- **ISR 已经缩到少于 `min.insync.replicas`**：leader 直接**拒收**，报 `NOT_ENOUGH_REPLICAS`，数据没写进去。这是闸门，宁可不服务也不假装安全（默认 `min.insync.replicas=1`，等于没闸门，要自己抬到 2）。
+- **写进去了，但副本没在 `request.timeout.ms` 内追平**：报 `NOT_ENOUGH_REPLICAS_AFTER_APPEND`——**leader 上已经有了**。客户端按重试再发一遍，于是同一件事落两条，这就是重复消费最主要的一个来源。
+
+**⑧ 只写进页缓存就算 ack**，刷盘由 OS 后台做（Kafka 不强制 fsync）——单机掉电不丢数据，靠的是"另外两份副本在别的 broker 上"，不是靠这台自己硬扛。
+
+### 2.6 这套结构凭什么扛得住
+
+吞吐是这套结构换来的默认结果，不是调出来的：
+
+| 设计 | 白赚了什么 | 付了什么 |
+|---|---|---|
+| 分区切开 | 写、复制、消费天然 N 路并行，扩吞吐就是加分区 | 分区数是消费并行度的天花板；每个分区还要吃 broker 的 fd、线程、内存和一份元数据 |
+| 只追加的日志段 | 磁盘只做顺序写，和随机写差一到两个数量级——这是敢拿磁盘当缓冲队列的前提；进程崩了重启只需截断尾部没写完的段，不必扫全表重建索引 | 不能按内容查、不能原地改，只能顺序读 + 稀疏索引定位 |
+| 用 OS 页缓存，不自建缓存 | 热数据就是页缓存，broker 重启它还在；同一份数据不会在内核与进程里各存一遍 | 冷读要碰磁盘；脏页何时回写由 OS 定，得留意系统参数 |
+| `sendfile` 零拷贝 | 发送时数据不进用户态，少几趟内核与用户态之间的来回拷贝 | 一旦要加密（TLS）或转换消息格式就退化成普通拷贝 |
+| 攒批 + 拉取 | 多条记录拼成一个批次一次往返，网络、磁盘、压缩都按块干活；消费者自己定节奏 | 延迟换吞吐，`linger.ms` 越大越省也越慢 |
+
+右边那一列就是它的边界：要按内容查、要原地改、要逐条 ACK 与延迟投递、要优先级队列、要毫秒级小批量，追加日志做不好。
+
+## 三、生产形态的骨架：跑一遍
+
+按生产形态给：多 broker、每分区 3 副本（同一分区的副本一定落在不同 broker 上，所以副本数不能多于 broker 数）、多 topic 多分区、多消费组。示例走 `PLAINTEXT` 且不认证，只为跑通骨架；真实集群还要配 TLS、SASL 与 ACL。
+
+**① 起集群**——3 台 broker **全兼任 controller**（3 节点 quorum，挂 1 台能自动切主）。配置只写一份，三台只差 `node.id` 和 `advertised.listeners`。注意 `#` 只能整行注释——Java Properties 会把行尾文字算进值里：
+
+```properties
+# config/kraft/server-1.properties —— kafka-2 / kafka-3 各拷一份，只改下面标出的两行
+# 一个进程同时跑两个角色；三台都是 voter（Raft 多数 = 2），挂 1 台仍能选出新的 active controller
+process.roles=broker,controller
+# 全集群唯一编号（controller 与 broker 共用编号空间），须与 voters 左边的数字一致；kafka-2 填 2、kafka-3 填 3
+node.id=1
+# controller 名单，格式 node.id@host:controller端口，只列 controller 不列 broker
+# 三台必须写完全相同的一行：静态写法下这是唯一的成员来源，写不一致就是各建各的 quorum
+# 新版本（3.7 引入，4.0 起成熟）还有另一种写法：不列死名单，改配 controller.quorum.bootstrap.servers=kafka-1:9093,...，成员由集群自己维护（增删 controller 不必全员改配置重启）
+controller.quorum.voters=1@kafka-1:9093,2@kafka-2:9093,3@kafka-3:9093
+# 本机监听的端口：9092 收发数据（客户端与 broker 间复制都走它），9093 只走 controller 选举与元数据复制
+listeners=PLAINTEXT://:9092,CONTROLLER://:9093
+# 注册进元数据的对外地址：客户端和其他 broker 按它回连本机，必须可解析可连通（写错就是客户端拿到一个连不上的地址）
+# kafka-2 / kafka-3 填各自的主机名（与 node.id 就是那两处差异）
+advertised.listeners=PLAINTEXT://kafka-1:9092
+# 沿用默认监听器名 PLAINTEXT / CONTROLLER，故 controller.listener.names、inter.broker.listener.name、listener.security.protocol.map 都可省
+# 段文件根目录；本台的元数据日志副本 __cluster_metadata 也落在这里
+# cluster.id 不写在配置里：format 把它写进本目录的 meta.properties，启动时与 quorum 不一致会拒启
+log.dirs=/var/kafka-logs
 ```
 
 ```bash
-docker compose up -d
+# 先格式化：cluster.id 三台必须一致，只生成一次、拷给另外两台
+CLUSTER_ID=$(kafka-storage.sh random-uuid)
+kafka-storage.sh format -t $CLUSTER_ID -c config/kraft/server-1.properties   # 另外两台换各自配置
+
+# 起 3 台（每台一条，-daemon 后台）：冷启动要先起够多数（3 台里至少 2 台），否则选不出 controller
+kafka-server-start.sh -daemon config/kraft/server-1.properties
+kafka-server-start.sh -daemon config/kraft/server-2.properties
+kafka-server-start.sh -daemon config/kraft/server-3.properties
+
 BOOT=kafka-1:9092,kafka-2:9092,kafka-3:9092
 ```
 
-**在做什么**：把集群拉起来——3 台节点互为副本去处，controller quorum 取奇数，`ADVERTISED_LISTENERS` 是客户端真正回连的地址（写的是容器网内名，业务客户端与集群同网络）。
+**在做什么**：只干一件事——让三台认出彼此、算成一家人（voters 一致 + cluster.id 一致 + 地址互相可达）；副本数与送达契约不在这里定，前者建 topic 时给 `--replication-factor`，后者在生产端配 `acks`。3 个 voter 换来**控制面自愈**：任一节点挂了，剩余两台过半即选出新 active controller，由它把失去 leader 的分区从 ISR 里提主（选主只能由 controller 做，voter 越少控制面越脆）。
 
 **② 建 topic**——按用途建三个：
 
@@ -121,7 +282,7 @@ kafka-topics.sh --bootstrap-server $BOOT --create --topic audit-log \
   --partitions 6 --replication-factor 3 --config retention.ms=2592000000
 ```
 
-**在做什么**：把三个 topic 的分区数与保留策略一次定清——分区数框住之后所有消费方的并行度，保留策略决定这份日志是事件流还是状态表。
+**在做什么**：分区数框住所有下游的并行度上限，保留策略决定这份日志是事件流还是状态表。
 
 **③ 生产端**——一个 client 写多个 topic：
 
@@ -134,7 +295,7 @@ defer cl.Close()
 
 errs := cl.ProduceSync(ctx,
     &kgo.Record{Topic: "user-events", Key: []byte(uid), Value: evt}, // 带 key → 同一实体落同一分区 → 有序
-    &kgo.Record{Topic: "audit-log", Value: line},                   // 不带 key → 轮询摊满各分区
+    &kgo.Record{Topic: "audit-log", Value: line},                   // 不带 key → 客户端自己挑，摊匀
 )
 if errs.FirstErr() != nil {
     slog.Error("produce failed", "err", errs.FirstErr())
@@ -155,7 +316,7 @@ func main() {
         kgo.SeedBrokers("kafka-1:9092", "kafka-2:9092", "kafka-3:9092"),
         kgo.ConsumerGroup(*group),
         kgo.ConsumeTopics(strings.Split(*topics, ",")...),
-        kgo.OffsetNewest(),      // 只在组内没有已提交位点时生效
+        kgo.OffsetNewest(),      // 相当于 auto.offset.reset=latest，只在组内没有已提交位点时生效
         kgo.DisableAutoCommit(), // 处理完再交位点
     )
     if err != nil {
@@ -174,23 +335,26 @@ func main() {
 ```
 
 ```bash
-go run ./consumer -group=dw-load      -topics=user-events               # 12 副本 / 12 分区：一人一个
-go run ./consumer -group=search-index -topics=user-events               # 4 副本 / 12 分区：每人摊 3 个
-go run ./consumer -group=cache-warm   -topics=user-events,user-profile  # 3 副本 / 12+6 分区：每人摊 6 个
-go run ./consumer -group=audit-sink   -topics=audit-log                 # 3 副本 / 6 分区：每人摊 2 个
+# 实例 = 消费组里的一个消费者成员（group member）：同一个 group.id、跑同一份代码的独立进程
+# 下面每条命令都要按注释的份数并行起多个进程（K8s 里就是 Deployment 的 replicas）
+go run ./consumer -group=dw-load      -topics=user-events               # 起 12 实例 / 12 分区：一人一个
+go run ./consumer -group=search-index -topics=user-events               # 起 4 实例 / 12 分区：每人摊 3 个
+go run ./consumer -group=cache-warm   -topics=user-events,user-profile  # 起 3 实例 / 12+6 分区：每人摊 6 个
+go run ./consumer -group=audit-sink   -topics=audit-log                 # 起 3 实例 / 6 分区：每人摊 2 个
 ```
 
-**在做什么**：一个下游一个组，一个组一份独立位点；组内副本数 ≤ 分区数。
+**在做什么**：一个下游一个组，一个组一份独立位点；实例数就是组内成员数——`dw-load` 12 实例对 12 分区刚好一人一个，`search-index` 4 实例摊 12 个分区、一人 3 个。
 
 **⑤ 核对形态**：
 
 ```bash
 kafka-topics.sh --bootstrap-server $BOOT --describe --topic user-events | head -4
-# Topic: user-events  Partition: 0  Leader: 1  Replicas: 1,2,3  Isr: 1,2,3
-# Topic: user-events  Partition: 1  Leader: 2  Replicas: 2,3,1  Isr: 2,3,1
+# Topic: user-events  PartitionCount: 12  ReplicationFactor: 3  Configs: cleanup.policy=delete,retention.ms=604800000
+#     Topic: user-events  Partition: 0  Leader: 1  Replicas: 1,2,3  Isr: 1,2,3
+#     Topic: user-events  Partition: 1  Leader: 2  Replicas: 2,3,1  Isr: 2,3,1
 ```
 
-| 用途 | topic | 分区 × 副本 | 保留 | 订阅它的消费组（副本数） |
+| 用途 | topic | 分区 × 分区副本数 | 保留 | 订阅它的消费组（消费者实例数） |
 |---|---|---|---|---|
 | 事件流 | `user-events` | 12 × 3 | delete 7d | `dw-load`(12)、`search-index`(4)、`cache-warm`(3) |
 | 状态流（CDC 灌入） | `user-profile` | 6 × 3 | compact | `cache-warm`(3) |
@@ -201,332 +365,59 @@ kafka-topics.sh --bootstrap-server $BOOT --describe --topic user-events | head -
 **⑥ 验证与演练**：
 
 ```bash
-# 多组独立：同一份数据，三份位点
+# 多组独立：换个 --group 就是另一套进度，同一批分区上的 CURRENT-OFFSET 互不相干
 kafka-consumer-groups.sh --bootstrap-server $BOOT --describe --group dw-load
+kafka-consumer-groups.sh --bootstrap-server $BOOT --describe --group search-index
+# 一个分区一行；CONSUMER-ID 列就是这块分区派给了哪个实例（12 分区 / 12 实例 → 一人一个）
 # GROUP     TOPIC        PARTITION  CURRENT-OFFSET  LOG-END-OFFSET  LAG  CONSUMER-ID
 # dw-load   user-events  0          128             128             0    consumer-1-a1b2c3
+# LAG = LOG-END-OFFSET - CURRENT-OFFSET，就是这个分区还堆着多少条没被消费——消费侧最该盯的一个数
 
 # 重放：把一个已停掉的组的位点倒回最早，重启就从头再读一遍
 kafka-consumer-groups.sh --bootstrap-server $BOOT --group search-index \
   --topic user-events --reset-offsets --to-earliest --execute
 
-# 容灾：停掉一台
-docker compose stop kafka-2
+# 容灾：停掉一台（连带少一个 voter，剩 2 台过半仍能选主、提 leader）
+ssh kafka-2 'kafka-server-stop.sh'
 kafka-topics.sh --bootstrap-server $BOOT --describe --under-replicated-partitions
 ```
 
-**在做什么**：确认三件事——多个组各读各的、位点能倒回去重放、挂一台不丢数据。
+**在做什么**：确认三件事——多个组各读各的、位点能倒回去重放、挂一台既不丢数据也不停服（controller 和分区 leader 都自动切）。
 
-## 三、八个名词站在哪一层
+## 四、总结
 
-先把第二章那些物件摆成一张完整的架构图：控制流走虚线，数据流走实线。
+**Kafka = 分布式日志系统**。Topic 是门面，Partition 管并行，Replica 管可靠，Segment 管存储，Consumer Group 管消费协同，Controller 管集群秩序。业务只看到 Topic + Group，其余全是内部实现细节。两条路径：
 
-```mermaid
-flowchart TB
-    subgraph PRD["生产端（写完就返回，不认识消费者）"]
-        direction LR
-        PA["业务服务<br/>写领域事件，带 key"]
-        PB["CDC / Kafka Connect<br/>写数据库变更"]
-    end
+```text
+写路径：
+  Producer → 序列化 → 分区路由（有 key 才 hash(key) % 分区数，无 key 由客户端挑）
+    → 攒批（RecordAccumulator）→ 直连 Partition Leader
+    → 顺序追加 Segment（写页缓存即算落盘）
+    → Follower 主动 Fetch 拉取同步 → ISR 全部确认 → 返回成功
 
-    subgraph CLU["Kafka 集群（KRaft，3 broker，无 ZooKeeper）"]
-        direction TB
-        CTRL["Controller quorum（3 台里选一个 leader）<br/>分区 leader 选举 · 副本重分配 · 元数据广播"]
-        subgraph BR1["broker kafka-1"]
-            N1["★ leader：user-events p0/p3/p6/p9<br/>　　　user-profile p1、audit-log p2 …<br/>　follower：其他分区的副本<br/>　　　__consumer_offsets p7"]
-        end
-        subgraph BR2["broker kafka-2"]
-            N2["★ leader：user-events p1/p4/p7/p10<br/>　　　user-profile p2、audit-log p0 …<br/>　follower：其他分区的副本<br/>　　　Group Coordinator（dw-load 组）"]
-        end
-        subgraph BR3["broker kafka-3"]
-            N3["★ leader：user-events p2/p5/p8/p11<br/>　　　user-profile p0、audit-log p1 …<br/>　follower：其他分区的副本<br/>　　　__consumer_offsets p19"]
-        end
-    end
-
-    subgraph CON["消费端：一个下游 = 一个消费组，位点互不影响"]
-        direction LR
-        G1["dw-load<br/>12 实例"]
-        G2["search-index<br/>4 实例"]
-        G3["cache-warm<br/>3 实例"]
-        G4["audit-sink<br/>3 实例"]
-    end
-
-    DST["下游系统：数仓 · 搜索引擎 · 缓存 · 业务库"]
-
-    PRD -->|"① Metadata：问任一 broker 要路<br/>② Produce：直连分区 leader，acks=all 等 ISR 齐"| CLU
-    N1 -.->|"③ 副本复制：follower 追 leader，追得上就在 ISR 里"| N2
-    N2 -.-> N3
-    CTRL -.->|"④ 元数据广播"| BR1
-    CON -->|"⑤ Fetch：按自己的位点拉，broker 侧 sendfile 零拷贝"| CLU
-    CON -->|"⑥ Commit：位点写进 __consumer_offsets"| CLU
-    CON -->|⑦ 落地| DST
+读路径：
+  Consumer → 入组拿分配 → poll() → 直连 Partition Leader
+    → 零拷贝（sendfile）返回批次 → 反序列化 → 业务处理
+    → 手动提交 offset → 存进 __consumer_offsets
 ```
 
-三句话读完：
-- **控制面与数据面分开**：④ 只负责选 leader、搬副本、广播元数据；①②③⑤⑥ 全在数据面，消息不过 controller；
-- **集群里没有全局角色**：每台 broker 都是"一部分分区的 leader + 一部分分区的 follower"，★ 打散得越均匀负载越平（第二章 ⑤ 就是去核这个）；
-- **两端都只认 topic 与组名**：生产者不知道有谁在消费，消费组之间不知道彼此存在，中间只是一份分区日志。
+两条限定：
 
-### 3.1 概念边界
+- **"ISR 全部确认才返回"只在 `acks=all` 时成立**：`acks=1` 只要 leader 写进页缓存就返回（follower 可能一份都没有），`acks=0` 发完就不管——"成功"的强度是生产端参数决定的，不是 broker 天生如此。
+- **"其余全是内部实现"不等于碰不到**：分区数与副本数是建 topic 时必须定的，定错只能加不能减；排障要看 `--describe` 的 leader 落点，按位点重放、指定分区写入更是直接操作 partition。准确说法是：**原理不用懂，参数必须懂**。
 
-| 名词 | 技术上是什么 | 谁持有 | 职责边界 |
+### 4.1 角色总表
+
+| 角色 | 职责一句话 | 生命周期 | 挂一台会怎样 |
 |---|---|---|---|
-| **Topic** | 逻辑分类名（`user-events`） | broker 元数据 | 只是分区的命名空间，**本身不是并行单位** |
-| **Partition** | 物理分片 = 一串只能追加的段文件 | broker | **顺序、并发、复制、迁移的唯一单位**，一切调优都落在它身上 |
-| **Offset** | 消息在分区内的单调递增下标 | 生产端收到 / 消费端提交 | 只在分区内有意义，**跨分区没有全局顺序** |
-| **Record Key** | 可选路由键 | 生产端 | 决定落哪个分区（hash），从而决定"谁和谁有序" |
-| **Broker** | 一个 Kafka 进程（K8s 里一个 Pod） | 你运维 | 承载若干分区的 leader / follower 副本 |
-| **Replica** | 某分区的一份拷贝 | broker | 读写默认都打 **leader**；follower 只追日志做容灾 |
-| **Consumer Group** | 共同消费一组 topic 的成员集合 | 消费端 + broker 协调 | **一个分区在同组内同一刻只派给一个成员**；组之间彼此独立 |
-| **Controller** | 集群大脑，KRaft quorum 中当选的那台 | broker 进程兼任 | 分区 leader 选举、副本重分配、元数据广播 |
-
-一次投递的分工就四句话：生产端按 key 选分区 → 分区 leader 追加并让 ISR 副本追平 → 消费组成员按自己的 offset 拉取 → 处理完把新 offset 提交回集群。
-
-### 3.2 分区：顺序与并发的唯一单位
-
-- **有 key**：`partition = hash(key) % 分区数`，同 key 永远同分区 → 分区内严格有序；不同 key 之间**不保证顺序**。要全局有序只能 1 个分区，等于放弃并行。
-- **无 key**：轮询或按批次粘性分配（`partitioner` 可配），吞吐优先。
-- **加分区不是无损扩容**：已有 key 会被重新映射到新分区，历史顺序被打断（只有幂等消费者敢这么干）；分区数**只能增不能减**。
-- 分区数的三条隐形天花板：组内消费者数（超出就空转）、文件句柄与磁盘（每分区每副本 = 一组段文件）、controller 元数据规模与 leader 选举耗时。经验算法：**先按"目标吞吐 ÷ 单分区吞吐"定下界，再拿"消费并行度"定上界**，别无脑堆到几百。
-
-### 3.3 消费组：多副本不等于重复消费
-
-```mermaid
-flowchart TB
-    subgraph BR["3 台 broker（p0/p1/p2 的 leader 打散）"]
-        L0["p0 leader @kafka-1"]
-        L1["p1 leader @kafka-2"]
-        L2["p2 leader @kafka-3"]
-    end
-    subgraph G1["消费组 dw-load：3 个实例"]
-        C1["实例 A ← p0"]
-        C2["实例 B ← p1"]
-        C3["实例 C ← p2"]
-    end
-    subgraph G2["消费组 search-index：1 个实例"]
-        D1["实例 X ← p0+p1+p2"]
-    end
-    L0 --> C1
-    L1 --> C2
-    L2 --> C3
-    L0 -.-> D1
-    L1 -.-> D1
-    L2 -.-> D1
-```
-
-（把第二章 `user-events` 的 12 分区等比缩成 3 个：`dw-load` 12 副本→ 3 副本，仍是一人一个分区；`search-index` 4 副本→ 1 副本，仍是实例数少于分区数。）
-
-三条铁律：
-
-1. **分区在同组内只属于一个消费者** → 消费并行度 = min(消费者数, 分区数)，消费者多于分区就是空转副本；
-2. **不同组各自维护 offset** → 同一份日志可被任意多个下游独立消费、独立回溯；
-3. 组内成员增减 / 订阅变化 / 成员超时都会触发 **rebalance**（分区重新分配）——它是第五章一类故障的主角。
-
-### 3.4 broker 侧内部：日志怎么存、元数据谁管
-
-| 内部件 | 干什么 | 为什么重要 |
-|---|---|---|
-| **段文件 segment** | 分区日志切成一段段文件（`log.segment.bytes` 默认 1GB）+ 稀疏索引 `.index` / `.timeindex` | **顺序写 + 页缓存 + `sendfile` 零拷贝**是 Kafka 吞吐反直觉的根源；过期删除与压缩都按段整块做，代价恒定 |
-| **Leader / Follower** | leader 收发一切读写，follower 持续 `Fetch` 追平日志 | 副本是**分区级** leader，不是 broker 级；各分区 leader 打散到不同 broker 才有负载均衡 |
-| **ISR** | 跟得上 leader 的副本集合（`replica.lag.time.max.ms` 默认 30s 内追平） | 写入算不算成功由它决定（见 4.1）；ISR 缩到只剩 leader = 该分区已在裸奔 |
-| **Controller + KRaft** | 3.3 预览、**4.0 起彻底移除 ZooKeeper**：controller quorum 用 Raft 维护元数据 topic，并向全体 broker 广播 | 少运维一个有状态依赖，元数据变更与 leader 切换更快 |
-| **`__consumer_offsets`** | 内部 topic（默认 50 分区、`cleanup.policy=compact`），存"哪个组读到哪个分区哪个位点" | 位点就是一张普通 KV：提交是幂等的，重复提交不会坏；**组停止消费超过 `offsets.retention.minutes`（默认 7 天）位点被清**，见第六章 |
-| **Group Coordinator** | 该组对应 `__consumer_offsets` 分区的 leader 所在 broker | 负责再均衡编排与位点提交；客户端所有协调流量最终都落到某台 broker 的这个角色上 |
-
-### 3.5 部署视角：整条链路怎么接力
-
-```mermaid
-sequenceDiagram
-    participant PR as 生产者
-    participant BR as 任一 broker<br/>元数据面 / Group Coordinator
-    participant LD as p0 Leader（kafka-1）
-    participant FS as Follower（kafka-2/3）
-    participant CS as 消费者<br/>(dw-load 组成员)
-
-    PR->>BR: ① Metadata 请求："p0 的 leader 是谁?"
-    BR-->>PR: kafka-1（就是 advertised.listeners 里那个地址）
-    PR->>LD: ② Produce(batch, key=uid)
-    LD->>LD: ③ 顺序追加段文件（写页缓存即算落盘）
-    FS->>LD: ④ Fetch 追平日志
-    FS-->>LD: ⑤ 追平 → 留在 ISR
-    LD-->>PR: ⑥ Ack(offset=42) ← acks=all 要等 ISR 齐
-    CS->>BR: ⑦ JoinGroup / SyncGroup
-    BR-->>CS: ⑧ 分配：你负责 p0，从已提交位点开始
-    CS->>LD: ⑨ Fetch(offset=42)
-    LD-->>CS: ⑩ records[42..]（sendfile 零拷贝）
-    CS->>BR: ⑪ Commit(offset=87) → 写进 __consumer_offsets
-```
-
-注意 ③：**默认写入只要进页缓存就能 ack**，刷盘由 OS 后台做（Kafka 不强制 fsync）。单台 broker 掉电靠副本兜底；整个机房级灾难要靠跨集群复制（MirrorMaker 2 / 多区域），别指望 `unclean.leader.election`。
-
-K8s 落地就三条：**broker 用 StatefulSet + 每 broker 独立 PVC**（段文件是顺序 IO，网络盘会先崩）、controller quorum 3 或 5 节点、`listeners` 拆内部 Service 与外部 LB 两套并各自配好 `advertised.listeners`；认证走 SASL（SCRAM/mTLS）+ ACL，Bitnami chart 或 Strimzi Operator（`Kafka` CR 里声明 listener、storage、entity operator）都是现成路线。
-
-## 四、不丢、不重、不乱：三条线的取舍
-
-### 4.1 生产端：写几次才算数
-
-| 配置 | 语义 | 代价 |
-|---|---|---|
-| `acks=0` | 发完不管 | 最快，broker 挂或网络抖动就丢；不能接受丢数据的场景一律别用 |
-| `acks=1` | leader 落页缓存即返回 | leader 挂且无人追平 → 丢这批 |
-| `acks=all` + `min.insync.replicas=2` + RF=3 | **至少 2 份副本落盘才算成功** | 多一趟复制；ISR 不足时直接报 `NOT_ENOUGH_REPLICAS`（写失败优于丢数据） |
-| `retries` + `enable.idempotence=true`（3.0 起默认开） | 网络抖动重发不产生重复：分区内靠 PID + 序列号去重 | 幂等要求 `acks=all`，且 `max.in.flight ≤ 5` 才不破坏分区内顺序；关掉幂等又开重试还可能乱序 |
-| `linger.ms` / `batch.size` | 攒批提吞吐 | 换一点延迟（毫秒级），吞吐与延迟的经典交换 |
-
-### 4.2 消费端：位点什么时候交，就决定了投递语义
-
-| 语义 | 怎么做 | 后果 |
-|---|---|---|
-| at-most-once | 拉到就先提交（自动提交的极端情形） | 崩了不重发 → **丢处理** |
-| **at-least-once**（工程默认） | 处理完再 `CommitRecords` | 提交前崩 → **重复消费**，业务必须幂等（唯一键 upsert / 去重表 / 版本比较） |
-| 事务精确一次 | 生产端 `transactional.id` + 消费端 `isolation.level=read_committed` | 只在 **Kafka → Kafka**（Kafka Streams / Flink 的 read-process-write）内成立；副作用写 PG / 调 HTTP 不在事务里，仍靠幂等 |
-
-**默认自动提交是新手最大的坑**：`enable.auto.commit=true`（多数客户端默认）时位点按 `auto.commit.interval.ms`（5s）后台提交，**与你是否处理完无关**。要语义可控就显式关掉，在处理循环末尾提交。
-
-### 4.3 保留、压缩与重放
-
-| 手段 | 配置 / 操作 | 用途 |
-|---|---|---|
-| 按时间/大小删旧段 | `retention.ms`（默认 7d）/ `retention.bytes` | 事件流基线；**消息不因被消费而删除** |
-| 日志压缩 | `cleanup.policy=compact` | 每个 key 只留最新值 → 变更日志、维表/配置同步（关系库的"当前态"投影） |
-| 重放 | 起新组 + `auto.offset.reset=earliest`；或 `kafka-consumer-groups.sh --reset-offsets --to-datetime … --execute` | 索引重建、下游 bug 修完补数据 |
-| 长保留出集群 | 分层存储 Tiered Storage（KIP-405，3.6+ 起逐步转正）/ MirrorMaker 2 | 不再靠本地盘硬撑几十天；顺带跨集群容灾 |
-| 重试与死信 | 消费端自建模式：主 topic → retry topic（按延迟分级）→ DLQ topic | Kafka **没有** SQS 式可见性超时、延迟投递、优先级队列，这些只能自己做 |
-
-## 五、半夜出事：一台 broker 崩 & 消费者 rebalance
-
-前面都是顺利路径，这一章看不顺利时它怎么自处。
-
-### 5.1 一台 broker 挂了
-
-接力顺序：controller 检测到该 broker 失联 → 对**它承载 leader 的那些分区**，从剩余 ISR 中选新 leader → broker 更新元数据 → 客户端刷新路由重连 → 读写恢复（中断通常亚秒到数秒）。数据本身不丢，因为副本在别的机器上。
-
-| 现象 | 机制 | 处置 |
-|---|---|---|
-| 写入报 `NOT_ENOUGH_REPLICAS` | `acks=all` + `min.insync.replicas=2`，但 ISR 只剩 1 | 这是"宁可写失败也不丢"的预期行为；先修副本，不要急着降配置 |
-| 监控显示 Under-Replicated Partitions（URP）> 0 | 有分区的副本没在 ISR 里 | 查那台 broker 的盘满 / GC 停顿 / 网络；**URP 长期不为 0 = 集群在裸奔** |
-| ISR 全灭（所有副本同灭） | 同机架 / 同盘 / 同可用区一起挂 | 打开 `unclean.leader.election.enable=true` 可让落后的非 ISR 副本上位——**保可用但丢已确认写入**，默认 false；这是可用性 vs 完整性的显式抉择 |
-| 恢复后 leader 全集中在少数 broker | 回来的机器只有 follower 身份 | `auto.leader.rebalance.enable`（默认开）会定期把 leader 切回首选节点；也可手工 `kafka-leader-election.sh` |
-| 单机房全丢 | 三副本调度在同一机架 | `broker.rack` + 副本跨机架分布，或跨可用区部署 |
-
-和 [[Redis]] 对照着记最好：**Redis 主从复制是异步的，故障切换必然存在丢数据窗口；Kafka 用 ISR + `acks` + `min.insync.replicas` 把"最多丢多少"变成一份可配置的契约**——这正是专业事件流平台的价值所在。
-
-### 5.2 rebalance：并发消费带来的两类事故
-
-触发时机：成员加入 / 退出（含优雅关闭）、订阅的 topic 分区数变化、`session.timeout.ms`（默认 45s）内心跳断、**`max.poll.interval.ms`（默认 5min）内没回来 poll**。
-
-```mermaid
-sequenceDiagram
-    participant CA as consumer A
-    participant GC as Group Coordinator
-    participant CB as consumer B
-
-    CA->>GC: 处理 p1 太慢，超时被踢 / 或主动 LeaveGroup
-    CB->>GC: 触发 Rebalance（JoinGroup）
-    GC->>GC: 重新分配：p1 从 A 转给 B
-    GC-->>CA: 新方案（A 不再拥有 p1）
-    GC-->>CB: 新方案（B 从上次提交位点重拉 p1）
-    Note over CA,CB: 窗口期：A 手上那批还在处理<br/>B 已重新开始消费同一分区 → 重复
-    CA->>GC: Commit（可能被拒：generation 已过期）
-```
-
-| 问题 | 根因 | 对策 |
-|---|---|---|
-| **rebalance 风暴**（日志刷 `Rebalance in progress` / `Member … has been evicted`，LAG 暴涨） | 单批处理耗时超过 `max.poll.interval.ms`；或 `max.poll.records` 太大 | **先解决"慢"，别先调参数**：调小批量、把 IO 密集的处理并发化（注意顺序与位点提交）、确实需要久就调大 `max.poll.interval.ms` |
-| 切换瞬间重复消费 | 旧成员手上的活没做完，新成员已按上一位点重拉 | at-least-once 的固有代价 → **业务幂等**是必答项；老协议是 stop-the-world 全组停顿，`CooperativeStickyAssignor` 与 4.x 默认的新消费端协议（KIP-848）改为增量再均衡，抖动明显变小 |
-| 每次滚动发布都全组停一次 | 成员每次重启都换身份 | 静态成员 `group.instance.id`（容器用固定 Pod 名），在 `session.timeout.ms` 内回来就不触发再均衡；组首次启动还有 `group.initial.rebalance.delay.ms`（默认 3s）等成员凑齐 |
-| 消费者加了但 LAG 不降 | 消费者数 > 分区数，多出来的拿不到分区 | 加分区（注意 3.2 的 key 重映射）或缩容消费者 |
-
-### 5.3 积压（LAG 一路涨）怎么救
-
-按代价从低到高：① 先定性——是生产端异常放大还是消费端变慢（看 broker 入流量与消费单条耗时）；② 消费组扩到分区数、优化批内耗时（把串行 IO 改并发，前提仍是幂等）；③ 加分区（接受 key 重映射带来的顺序扰动）；④ **旁路泄压**：把当前积压转储到新 topic，由新建的消费组慢慢补，老组从末尾继续跟实时流量；⑤ 非关键事件按规则丢弃。**不要靠"重启消费者"缓解**——重启只会触发一轮再均衡，位点还是那些位点。
-
-## 六、命令速查与新手报错
-
-先钉三个反复出现的名词：
-
-| 名词 | 一句话 |
-|---|---|
-| **LAG** | `LOG-END-OFFSET − CURRENT-OFFSET`，组在该分区落后多少条；连续观测用 Burrow / kafka-exporter + Grafana |
-| **URP** | Under-Replicated Partitions，副本没在 ISR 内的分区数——**集群健康第一指标**，比 LAG 更该报警 |
-| **`auto.offset.reset`** | **只在"该组没有已提交位点"时生效**（默认 `latest`）；已提交过就从提交点续，改这个参数不会让它回头重读 |
-
-| 命令 | 干啥 |
-|---|---|
-| `kafka-topics.sh --describe --topic T --bootstrap-server b:9092` | 看分区数、每分区 leader、ISR / ARS |
-| `kafka-topics.sh --alter --partitions N` / `--config retention.ms=…` | 扩分区（不能缩）、改 topic 级配置 |
-| `kafka-consumer-groups.sh --describe --group G` | 每分区 CURRENT-OFFSET / LAG / 分配给了哪个成员 |
-| `kafka-consumer-groups.sh --reset-offsets --to-earliest / --to-datetime / --shift-by --execute` | 回溯重放；**必须先停掉该组的所有消费者** |
-| `kafka-metadata-quorum.sh --bootstrap-server b:9092 describe --status` | KRaft controller quorum 健康（谁当选、follower 落后多少） |
-| `kafka-configs.sh --alter --entity-type brokers --entity-name 1 --add-config …` | 改 broker 级动态配置，免重启 |
-| `kafka-reassign-partitions.sh` | 手工搬副本（磁盘不均 / 机器下线）；新版本支持 `--goal` 按均衡目标自动算 |
-| `kcat -b $BOOT -t T -C` / `-P` | 终端里快速收 / 发（原名 kafkacat），排障比自带脚本顺手得多 |
-| `kafka-features.sh --describe / --upgrade` | KRaft 特性版本开关，跨大版本升级用 |
-
-新手最常撞的五条：
-
-| 现象 / 报错 | 多半是这里 |
-|---|---|
-| 能连 bootstrap，但一直 `LEADER_NOT_AVAILABLE` / 超时 / 日志里冒出连不上的 `localhost:32xxx` | **`advertised.listeners` 配成了容器内部地址**：元数据返回的 leader 地址客户端根本回连不去。改成外部可达地址，或内外双 listener |
-| "消息丢了"（消费者拉不到） | 三连查：topic `retention.ms` 是否已过期 → 组已提交位点是否早已越过（`--describe`）→ 新组 `auto.offset.reset=latest` 只读增量 |
-| LAG 持续上涨 / 干脆不消费 | 先看消费者数 vs 分区数（3.3 铁律 1），再看日志有没有 rebalance 循环（5.2 第一条） |
-| `NOT_ENOUGH_REPLICAS` | `acks=all` + `min.insync.replicas` 把写挡住了，先查 URP 和挂掉的 broker，而不是先降副本要求 |
-| 停了几天的服务重新上线，直接跳到最新、中间全没处理 | 组停摆超过 `offsets.retention.minutes`（默认 7d）**位点被清**，重启按 `auto.offset.reset=latest` 定位。长期不消费又可能补数据的组，位点保留期要调长 |
-
-## 七、整体总结
-
-### 7.1 角色总表
-
-| 角色 | 职责一句话 | 生命周期 | 崩了怎么办 |
-|---|---|---|---|
-| Topic / Partition | 事件的分类与分片 | 建了就在，旧段按 retention 淘汰 | 分区 leader 挂 → controller 从 ISR 选新 leader |
-| Broker | 承载副本、处理读写与复制 | 7×24 有状态集群，数据在本地盘 | 单台灭不影响数据（副本在别处）；全副本灭才丢 |
-| Controller（KRaft quorum） | 元数据 + leader 选举 + 副本调度 | quorum 多数存活即可用 | 少数派故障自动切主，无需人工 |
-| Producer | 按 key 选分区、追加事件 | 按需进程，无状态 | 靠重试 + 幂等；`acks` / `min.insync` 决定丢不丢 |
-| Consumer | 拉取、处理、推进位点 | 组内成员，可动态增减 | 触发 rebalance，未提交位点之后的消息会被重放 → 幂等兜底 |
+| Topic / Partition | 事件的分类与分片 | 建了就在，旧段按 retention 淘汰 | 它是被切的对象：controller 从剩余 ISR 里给这些分区选新 leader，读写短暂中断后自复 |
+| Replica | leader 接读写，follower 只追日志、等着继任 | 建 topic 时 `--replication-factor` 定份数 | 挂一台只是少一份副本，ISR 缩了照样服务；长期追不上的会被踢出 ISR |
+| Segment | 分区的物理载体，顺序追加 + 稀疏索引 | 随分区增长，按 retention 整段删（compact 型合并旧值） | 段跟着副本走，这台盘没了就读别处的副本 |
+| Broker | 承载副本、处理读写与复制 | 7×24 有状态集群，数据在本地盘 | 数据不丢（副本在别处）；只有全副本同灭才真丢 |
+| Controller（KRaft quorum） | 元数据 + leader 选举 + 副本调度 | quorum 多数存活即可用（3 voter 忍 1 台） | 剩余 voter 里选出新的 active controller，无需人工；多数一起灭才失去控制面，此时数据面照跑 |
+| Producer | 按 key 选分区、追加事件 | 按需进程，无状态 | 靠重试 + 幂等；`acks` / `min.insync.replicas` 决定丢不丢 |
+| Consumer | 拉取、处理、推进位点 | 组内成员，可动态增减 | 触发再均衡，未提交位点之后的消息会被重放 → 幂等兜底 |
 | Consumer Group | 一份独立的消费进度 | 位点存 `__consumer_offsets`（默认保留 7 天） | 停摆超期位点被清；换组名 = 全新进度（重放的入口） |
-| Group Coordinator | 编排再均衡、收位点 | 某台 broker 兼任，随分区 leader 迁移 | leader 换人后客户端刷新元数据即可 |
-
-### 7.2 Kafka 完整工作流程
-
-从上线到跑通一条事件流，八个动作：
-
-1. **部署 broker 集群**：KRaft 模式下 controller quorum + N 台 broker，都是同一份二进制不同角色；数据落在各 broker 本地盘（K8s 里 StatefulSet + PVC）；
-2. **建 topic，定分区数与 RF**：分区数决定并行度上界，RF 决定容灾；生产环境关掉 `auto.create.topics.enable`；
-3. **生产端取元数据**：SDK 先问"各分区的 leader 在哪台 broker"，缓存路由表（`advertised.listeners` 就是这一步返回的地址）；
-4. **按 key 选分区、攒批 append**：同 key 同分区 → 分区内有序；批大小与 `linger.ms` 决定吞吐；
-5. **leader 落盘 + ISR 复制**：顺序追加段文件（写页缓存即可），follower `Fetch` 追平后进 ISR；
-6. **满足 `acks` 契约才回 ack**：`acks=all` + `min.insync.replicas=2` = 至少两份落盘；生产端拿到 offset；
-7. **消费组再均衡并分配分区**：成员 JoinGroup / SyncGroup，coordinator 保证"一个分区同组内只给一个成员"；
-8. **按 offset 拉取、处理、提交位点**：Fetch 走零拷贝；处理完把新 offset 写进 `__consumer_offsets`。崩了就从上次的已提交位点重拉——**所以业务侧的幂等不是可选项，是这套语义的前提**。
-
-### 7.3 什么时候别用它
-
-- 只要**请求-响应**：那是 HTTP / gRPC 的活，别为了异步而绕一圈 broker；
-- 队列语义重于流语义：需要单条 ACK、延迟投递、优先级队列、按内容路由 → RabbitMQ / NATS JetStream / 云厂商 SQS 更贴；
-- 只有 1 个下游、不需要重放、QPS 很低：一张任务表 + 定时任务更省，Kafka 是**有状态集群，要人养**（分区、ISR、容量、保留策略、磁盘 IO）；
-- 需要"多步骤流程保证跑完"的状态机 → [[Temporal]]；Kafka 只负责把事件送到，不管你有没有做完；
-- 轻量共享状态 / 短队列 → [[Redis]] 的 list / stream 够用了（但重放能力、吞吐、生态不在一个量级）。
-
-### 7.4 生态与选型边界
-
-| 方案 | 定位 |
-|---|---|
-| **Apache Kafka** | 事实标准；KRaft 去掉 ZK 依赖，分层存储与 Share Groups / Queues（KIP-559）正在补"队列"能力 |
-| **Redpanda** | C++ 重写、无 JVM 无 ZK，协议兼容；单二进制运维取向 |
-| **AutoMQ** | 存算分离，把分区日志放对象存储（S3/OSS），弹性与成本优势明显 |
-| **Pulsar** | 计算存储分离 + 原生多租户，流与队列都做，Broker/BookKeeper 两套组件 |
-| **RabbitMQ / NATS** | 任务分发语义（每消息确认、路由、延迟），不是可重放日志 |
-| 周边 | **Kafka Connect**（与 DB / 对象存储的现成管道）、**ksqlDB / Flink / Kafka Streams**（流处理）、**Burrow / Cruise Control / kafka-exporter**（LAG 与再均衡观测、副本自动均衡） |
+| Group Coordinator | 编排再均衡、收位点 | 某台 broker 兼任，随 `__consumer_offsets` 分区 leader 迁移 | leader 换人后客户端刷新元数据即可 |
 
 **一句话**：Kafka 把"某件事发生了"做成一份所有下游都能独立读取、可回溯的公共账本；你交出**分区内才有序 + 消费必须幂等 + 有状态集群要养**这三条纪律，换回生产端与全部下游的彻底解耦。
-
-## 相关
-
-- 上游：[[平台组件]]（MOC）
-- 项目用法：[[Kafka项目实战]]（审计日志异步传送带：apiserver 产、独立进程消费落 PG）
-- 流程编排对照：[[Temporal]]（控制流 vs 数据流；常见组合是 Kafka 进、Temporal 编排）
-- 轻量替代对照：[[Redis]]（list / stream 与 pubsub 的能力边界、复制一致性语义差异）
-- 交付与部署：[[Helm&Kustomize]]（bitnami chart）· [[GitOps 与 FluxCD]]（Strimzi CR 的 GitOps 交付）
-- 可观测配合：[[SigNoz]]（消费端 trace 与 LAG 指标）· [[KPS 与 Keep]]（URP / LAG 告警）
-- 官方文档：[Kafka](https://kafka.apache.org/documentation/) · [KRaft 迁移](https://kafka.apache.org/40/overview/) · [franz-go](https://github.com/twmb/franz-go) · [kcat](https://github.com/edenhill/kcat) · [Strimzi](https://strimzi.io/)
