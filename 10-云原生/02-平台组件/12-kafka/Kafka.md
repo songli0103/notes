@@ -172,28 +172,24 @@ sequenceDiagram
 
     PR->>B1: ① bootstrap：连任一 broker，发 Metadata 请求
     B1-->>PR: ② 元数据（order 三个分区各自的 leader 地址）
-    Note over PR: ③ 序列化 key / value<br/>④ 有 key 才 hash(key) % 分区数 定位分区<br/>⑤ 记录写进 RecordAccumulator 缓冲区
-    Note over PR: ⑥ 攒够 batch.size 或等满 linger.ms，Sender 线程取出成批发送
+    Note over PR: 生产端攒批：③ 序列化；④ 有 key 才 hash(key) % 分区数 定位；⑤ 写进 RecordAccumulator 缓冲；⑥ 攒够 batch.size 或等满 linger.ms，Sender 取出成批发送
     PR->>B1: ⑦ ProduceRequest（topic=order，partition=p0，一批记录）
     B1->>B1: ⑧ 顺序追加 order-0 的 Segment 文件（写页缓存即算落盘）
-    Note over B1: topic 只是分区目录的归组名，落盘、复制、迁移的单位都是分区
     B23->>B1: ⑨ Fetch 追平日志（掉队超 30 秒就出 ISR）
     alt ISR 全部追平
         B1-->>PR: ⑩ ProduceResponse（acks=all 才算成功，带 offset）
     else 超时仍没等齐
         B1-->>PR: ⑩ 返回错误，客户端重试（此时可能已写成功，于是出现重复）
     end
-
     CS->>B1: ⑪ JoinGroup（组名 + 订阅 order）
     B1-->>CS: ⑫ SyncGroup 分配方案（实例 1 负责 p0，从已提交位点续读）
-    Note over CS,B1: 该组第一次消费、没有已提交位点时，按 auto.offset.reset 选 earliest 或 latest
-    Note over CS,B1: 入组之后按 heartbeat.interval.ms 持续续约，成员增减或心跳超时就会触发再均衡，⑪ ⑫ 重来
+    Note over CS,B1: 该组第一次消费、没有已提交位点时，按 auto.offset.reset 选 earliest 或 latest；入组后按 heartbeat.interval.ms 续约，成员增减或心跳超时就触发再均衡，⑪ ⑫ 重来
     CS->>B1: ⑬ FetchRequest（order / p0，offset=42）
     Note over B1,CS: 长轮询（无新数据就 hold 到 fetch.max.wait.ms 再返回空批次）
     B1-->>CS: ⑭ 消息批次（按稀疏索引定位段文件，sendfile 零拷贝）
     Note over CS: ⑮ 反序列化 + 业务处理
     CS->>B1: ⑯ Commit(offset=87)
-    Note over CS,B1: 提交的键是（组名 + topic + 分区），写进 __consumer_offsets，它也是个 topic
+    Note over CS,B1: 位点写进 __consumer_offsets（它也是个 topic），键是（组名 + topic + 分区）
     CS->>B1: ⑰ 下一轮 poll（回到 ⑬）
 ```
 
